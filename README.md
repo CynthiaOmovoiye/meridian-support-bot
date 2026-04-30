@@ -11,6 +11,8 @@ pinned: false
 
 A production-ready prototype of an AI-powered customer support and shopping assistant for Meridian Electronics, built for the GenAI bootcamp MCP assessment.
 
+GitHub repository: https://github.com/CynthiaOmovoiye/meridian-support-bot
+
 ## Architecture
 
 - **UI**: Streamlit with a luxury e-commerce design — sidebar AI concierge + Shop / Cart / Orders tabs
