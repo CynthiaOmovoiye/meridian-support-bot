@@ -4,8 +4,10 @@ from dataclasses import dataclass
 
 from openai import OpenAI
 
+from src.auth_flow import initiate_auth_flow
 from src.config import Settings
 from src.mcp_tools import MeridianTools
+from src.safety import is_valid_email
 
 
 SYSTEM_PROMPT = """You are Meridian's personal shopping concierge — a knowledgeable expert in consumer electronics.
@@ -20,9 +22,10 @@ Your style: warm, precise, and concise — like a trusted shop floor expert, not
 
 Critical rules:
 - Always use tools to retrieve real product data before answering availability or price questions. Never guess.
-- Never ask for or repeat a customer's PIN — authentication is handled separately.
+- Never ask for or repeat a customer's PIN.
+- If a customer wants to sign in, ask for their email address only. Once you know the email, call initiate_auth_flow. The secure PIN widget is rendered by the UI outside chat and outside your context.
 - Never confirm an order was placed unless the create_order tool explicitly succeeded.
-- If order history is requested but the customer is not authenticated, tell them to sign in via the header.
+- If order history is requested but the customer is not authenticated, offer to start secure sign-in and ask for their email address.
 - Keep responses concise — one to three short paragraphs at most.
 """
 
@@ -83,6 +86,27 @@ _PUBLIC_TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "initiate_auth_flow",
+            "description": (
+                "Start secure sign-in for a customer. Use this only after the customer has provided "
+                "their email address. It returns an auth session token used by the UI to render a PIN "
+                "entry widget; never ask for the PIN in chat."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "email": {
+                        "type": "string",
+                        "description": "The customer's email address.",
+                    }
+                },
+                "required": ["email"],
+            },
+        },
+    },
 ]
 
 # Additional tools unlocked when the customer is authenticated
@@ -139,6 +163,7 @@ _AUTH_TOOLS = [
 class ChatResult:
     response: str
     tool_used: str | None = None
+    auth_challenge: dict[str, str] | None = None
 
 
 class MeridianChatbot:
@@ -174,6 +199,7 @@ class MeridianChatbot:
 
         available_tools = _PUBLIC_TOOLS + (_AUTH_TOOLS if customer_id else [])
         last_tool_used: str | None = None
+        auth_challenge: dict[str, str] | None = None
 
         for _ in range(6):  # max 6 rounds — enough for compound queries
             response = self.llm.chat.completions.create(
@@ -188,7 +214,7 @@ class MeridianChatbot:
 
             if not msg.tool_calls:
                 text = msg.content or "I'm not sure how to help with that. Could you rephrase?"
-                return ChatResult(response=text, tool_used=last_tool_used)
+                return ChatResult(response=text, tool_used=last_tool_used, auth_challenge=auth_challenge)
 
             # Build assistant message dict for the next round
             messages.append({
@@ -208,11 +234,21 @@ class MeridianChatbot:
             for tc in msg.tool_calls:
                 last_tool_used = tc.function.name
                 result = self._run_tool(tc.function.name, tc.function.arguments, customer_id)
+                if tc.function.name == "initiate_auth_flow":
+                    try:
+                        parsed = json.loads(result)
+                    except json.JSONDecodeError:
+                        parsed = {}
+                    token = parsed.get("auth_session_token")
+                    email = parsed.get("email")
+                    if token and email:
+                        auth_challenge = {"auth_session_token": str(token), "email": str(email)}
                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
 
         return ChatResult(
             response="I had trouble completing that request — please try again.",
             tool_used=last_tool_used,
+            auth_challenge=auth_challenge,
         )
 
     def _run_tool(self, name: str, arguments_json: str, customer_id: str | None) -> str:
@@ -235,6 +271,20 @@ class MeridianChatbot:
             if name == "get_product":
                 sku = str(args.get("sku", "")).upper()[:10]
                 return self.tools.get_product(sku)
+
+            if name == "initiate_auth_flow":
+                email = str(args.get("email", "")).strip().lower()[:254]
+                if not is_valid_email(email):
+                    return json.dumps({"status": "error", "message": "A valid email address is required."})
+                challenge = initiate_auth_flow(email)
+                return json.dumps(
+                    {
+                        "status": "pending",
+                        "auth_session_token": challenge.session_token,
+                        "email": challenge.email,
+                        "message": "Secure PIN entry ready. The PIN must be entered in the UI widget.",
+                    }
+                )
 
             if name == "list_orders":
                 if not customer_id:

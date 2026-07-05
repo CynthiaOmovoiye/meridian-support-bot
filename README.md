@@ -19,16 +19,17 @@ GitHub repository: https://github.com/CynthiaOmovoiye/meridian-support-bot
 - **LLM**: OpenRouter (`gpt-4o-mini`) with native tool-calling in an agentic loop — the LLM discovers and calls MCP tools directly
 - **MCP**: Streamable HTTP MCP client connecting to `https://order-mcp-74afyau24q-uc.a.run.app/mcp`
 - **Caching**: Session-scoped TTL cache (2–5 min for products, 30 s for orders) — reduces MCP round-trips and latency
-- **Security**: Auth-gated tools, input sanitisation, email masking, no PIN in LLM context
+- **Security**: Auth-gated tools, input sanitisation, email masking, secure PIN widget outside the LLM context
 
-## MCP Tools Used
+## Tools Used
 
 | Tool | Purpose |
 |------|---------|
 | `search_products` | Free-text product search |
 | `list_products` | Browse by category |
 | `get_product` | Full product details by SKU |
-| `verify_customer_pin` | Authenticate returning customers |
+| `initiate_auth_flow` | LLM-callable tool that starts secure sign-in with email only |
+| `verify_customer_pin` | Direct UI-to-MCP PIN verification; never exposed to the LLM |
 | `get_customer` | Customer profile (authenticated) |
 | `list_orders` | Order history (authenticated) |
 | `get_order` | Order detail (authenticated) |

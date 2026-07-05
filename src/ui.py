@@ -7,6 +7,7 @@ from typing import Any
 
 import streamlit as st
 
+from src.auth_flow import complete_auth_flow, extract_customer_id, has_pending_challenge, initiate_auth_flow
 from src.catalog import Product, parse_orders, parse_products
 from src.chatbot import MeridianChatbot
 from src.config import get_settings
@@ -234,6 +235,12 @@ def _render_concierge(ok: bool, tools: MeridianTools | None, chatbot: MeridianCh
                                 f"**{product.name}**  \n`{product.sku}` - ${product.price:,.2f} - {product.stock} in stock"
                             )
                             _render_chat_product_actions(product, index, product_index)
+                    if msg.get("signed_in_suggestions"):
+                        _render_signed_in_suggestions(index)
+
+    active_auth_index = _active_chat_auth_index()
+    if active_auth_index is not None and tools:
+        _render_chat_auth_prompt(active_auth_index, tools)
 
     # Chat input pinned at the bottom of the sidebar
     if prompt := st.chat_input("Ask your concierge...", key="concierge_input"):
@@ -284,6 +291,19 @@ def _handle_concierge_message(
     if not prompt:
         return
 
+    if _looks_like_pin_submission(prompt):
+        st.session_state.messages.append({"role": "user", "content": "[PIN entry redacted]"})
+        st.session_state.messages.append(
+            {
+                "role": "assistant",
+                "content": (
+                    "For your security, I cannot accept a PIN in chat. "
+                    "Please enter it in the secure sign-in field above."
+                ),
+            }
+        )
+        return
+
     st.session_state.messages.append({"role": "user", "content": prompt})
 
     # Cart-action shortcut: "add [SKU] to cart" does not need LLM.
@@ -318,7 +338,18 @@ def _handle_concierge_message(
             message["products"] = [_product_to_dict(item) for item in products]
         st.session_state.messages.append(message)
         return
-    elif tools and _is_order_history_prompt(prompt):
+    elif tools and _requires_chat_auth(prompt) and not st.session_state.customer_id:
+        post_auth_prompt = prompt if _is_auth_only_action_prompt(prompt) else None
+        st.session_state.messages.append(
+            {
+                "role": "assistant",
+                "content": "I can help with that after secure sign-in.",
+                "auth_prompt": True,
+                "post_auth_prompt": post_auth_prompt,
+            }
+        )
+        return
+    elif tools and _is_order_history_prompt(prompt) and st.session_state.customer_id:
         response = _handle_order_history_prompt(tools)
     elif chatbot:
         history = st.session_state.messages[:-1]  # exclude the message we just added
@@ -328,6 +359,11 @@ def _handle_concierge_message(
             conversation_history=history,
         )
         response = result.response
+        message = {"role": "assistant", "content": response}
+        if result.auth_challenge:
+            message["auth_challenge"] = result.auth_challenge
+        st.session_state.messages.append(message)
+        return
     else:
         response = "Service unavailable. Please try again."
 
@@ -336,7 +372,7 @@ def _handle_concierge_message(
 
 def _handle_order_history_prompt(tools: MeridianTools) -> str:
     if not st.session_state.customer_id:
-        return "Please sign in using the header so I can securely show your order history."
+        return "I can show your order history after secure sign-in."
 
     raw_orders = tools.list_orders(st.session_state.customer_id)
     orders = parse_orders(raw_orders)
@@ -464,20 +500,213 @@ def _open_sign_in_dialog(tools: MeridianTools | None) -> None:
         try:
             with st.spinner("Signing you in securely..."):
                 result = tools.verify_customer_pin(email, pin)
-            st.session_state.customer_id = _extract_customer_id(result)
-            st.session_state.customer_email = email
-            st.session_state.customer_profile = result
-            token = secrets.token_urlsafe(24)
-            AUTH_SESSIONS[token] = {
-                "customer_id": st.session_state.customer_id,
-                "customer_email": email,
-                "customer_profile": result,
-            }
-            st.query_params["msid"] = token
+            _apply_auth_result(_extract_customer_id(result), email, result)
             _notice("Welcome back.", "success")
             st.rerun()
         except Exception as exc:
             _notice(f"Sign-in failed: {exc}", "error")
+
+
+def _render_chat_auth_prompt(index: int, tools: MeridianTools) -> None:
+    message = st.session_state.messages[index]
+    if st.session_state.customer_id:
+        _notice(f"Signed in as {_mask_email(st.session_state.customer_email or '')}.", "success")
+        return
+
+    if message.get("auth_challenge"):
+        _render_auth_challenge_widget(message["auth_challenge"], tools, f"chat_auth_{index}")
+        return
+
+    if not message.get("auth_email_entry") and not message.get("auth_challenge"):
+        st.button(
+            "Sign in securely",
+            type="primary",
+            key=f"chat_auth_start_{index}",
+            on_click=_start_chat_auth_email_entry,
+            args=(index,),
+        )
+        return
+
+    if message.get("auth_email_entry") and not message.get("auth_challenge"):
+        if message.get("auth_error"):
+            _notice(str(message["auth_error"]), "warning")
+        email = st.text_input(
+            "Email address",
+            placeholder="you@example.com",
+            key=f"chat_auth_email_{index}",
+        )
+        st.button(
+            "Continue",
+            type="primary",
+            key=f"chat_auth_email_continue_{index}",
+            on_click=_continue_chat_auth_flow,
+            args=(index, f"chat_auth_email_{index}"),
+        )
+
+
+def _active_chat_auth_index() -> int | None:
+    if st.session_state.customer_id:
+        return None
+    for index in range(len(st.session_state.messages) - 1, -1, -1):
+        message = st.session_state.messages[index]
+        if message.get("role") == "assistant" and (
+            message.get("auth_prompt") or message.get("auth_challenge") or message.get("auth_email_entry")
+        ):
+            return index
+    return None
+
+
+def _start_chat_auth_email_entry(index: int) -> None:
+    messages = list(st.session_state.messages)
+    messages[index] = {**messages[index], "auth_email_entry": True}
+    st.session_state.messages = messages
+
+
+def _continue_chat_auth_flow(index: int, email_key: str) -> None:
+    email = str(st.session_state.get(email_key, "")).strip().lower()
+    messages = list(st.session_state.messages)
+    message = dict(messages[index])
+    if not is_valid_email(email):
+        message["auth_error"] = "Please enter a valid email address."
+        messages[index] = message
+        st.session_state.messages = messages
+        return
+
+    challenge = initiate_auth_flow(email)
+    message.pop("auth_email_entry", None)
+    message.pop("auth_error", None)
+    message["auth_challenge"] = {
+        "auth_session_token": challenge.session_token,
+        "email": challenge.email,
+        "post_auth_prompt": message.get("post_auth_prompt", ""),
+    }
+    messages[index] = message
+    st.session_state.messages = messages
+
+
+def _render_auth_challenge_widget(
+    challenge: dict[str, str],
+    tools: MeridianTools | None,
+    key_prefix: str,
+) -> None:
+    session_token = challenge.get("auth_session_token", "")
+    email = challenge.get("email", "")
+
+    if st.session_state.customer_id:
+        _notice(f"Signed in as {_mask_email(st.session_state.customer_email or email)}.", "success")
+        return
+
+    if not tools:
+        _notice("Service unavailable.", "error")
+        return
+
+    if not session_token or not has_pending_challenge(session_token):
+        _notice("This sign-in field has expired. Ask me to sign you in again.", "warning")
+        return
+
+    st.markdown(
+        f'<div class="secure-auth-box"><p>Secure PIN entry for <b>{_mask_email(email)}</b></p></div>',
+        unsafe_allow_html=True,
+    )
+    pin = st.text_input(
+        "PIN",
+        type="password",
+        max_chars=4,
+        placeholder="4-digit PIN",
+        key=f"{key_prefix}_pin_{session_token}",
+    )
+
+    if st.button("Complete secure sign-in", type="primary", key=f"{key_prefix}_submit_{session_token}"):
+        if not is_valid_pin(pin):
+            _notice("PIN must be exactly 4 digits.", "warning")
+            return
+        with st.spinner("Signing you in securely..."):
+            result = complete_auth_flow(session_token, pin, tools.verify_customer_pin)
+        if not result.success:
+            _notice("Sign-in failed. Please check the PIN or start a new sign-in.", "error")
+            return
+        _apply_auth_result(result.customer_id or "", result.customer_email or email, result.customer_profile or "")
+        if key_prefix.startswith("chat_auth_"):
+            _complete_chat_auth_followup(challenge, tools)
+            st.rerun()
+        _notice("Welcome back.", "success")
+        st.rerun()
+
+
+def _complete_chat_auth_followup(challenge: dict[str, str], tools: MeridianTools) -> None:
+    _clear_chat_auth_state()
+    post_auth_prompt = str(challenge.get("post_auth_prompt", "")).strip()
+    if post_auth_prompt:
+        st.session_state.messages.append(
+            {
+                "role": "assistant",
+                "content": _run_post_auth_prompt(post_auth_prompt, tools),
+            }
+        )
+        return
+
+    st.session_state.messages.append(
+        {
+            "role": "assistant",
+            "content": "You're signed in. Here are a few things I can help with now:",
+            "signed_in_suggestions": True,
+        }
+    )
+
+
+def _clear_chat_auth_state() -> None:
+    messages = []
+    for msg in st.session_state.messages:
+        if not isinstance(msg, dict):
+            messages.append(msg)
+            continue
+        cleaned = dict(msg)
+        for key in ("auth_prompt", "auth_email_entry", "auth_challenge", "auth_error", "post_auth_prompt"):
+            cleaned.pop(key, None)
+        messages.append(cleaned)
+    st.session_state.messages = messages
+
+
+def _run_post_auth_prompt(prompt: str, tools: MeridianTools) -> str:
+    lowered = prompt.lower()
+    if _is_order_history_prompt(prompt) or "order" in lowered or "shipment" in lowered:
+        return _handle_order_history_prompt(tools)
+    if "profile" in lowered or "account" in lowered:
+        return tools.get_customer(st.session_state.customer_id)
+    if "checkout" in lowered:
+        return "You're signed in. Open the Cart tab to review and place your order."
+    return "You're signed in. What would you like to do next?"
+
+
+def _render_signed_in_suggestions(index: int) -> None:
+    suggestions = [
+        ("My orders", "Show my recent orders"),
+        ("My profile", "Show my account profile"),
+        ("Checkout", "Help me checkout"),
+        ("Find accessories", "Show me accessories"),
+    ]
+    for label, prompt in suggestions:
+        if st.button(label, key=f"signed_in_sug_{index}_{label}", use_container_width=True):
+            with st.spinner("Meridian Concierge is checking live account data..."):
+                _handle_concierge_message(
+                    prompt,
+                    st.session_state.get("_tools"),
+                    st.session_state.get("_chatbot"),
+                )
+            st.rerun()
+
+
+def _apply_auth_result(customer_id: str, email: str, profile: str) -> None:
+    st.session_state.customer_id = customer_id
+    st.session_state.customer_email = email
+    st.session_state.customer_profile = profile
+    token = secrets.token_urlsafe(24)
+    AUTH_SESSIONS[token] = {
+        "customer_id": customer_id,
+        "customer_email": email,
+        "customer_profile": profile,
+    }
+    st.query_params["msid"] = token
 
 
 # ---------------------------------------------------------------------------
@@ -593,14 +822,28 @@ def _render_cart(tools: MeridianTools) -> None:
     for sku, item in list(cart.items()):
         subtotal = item["price"] * item["quantity"]
         total += subtotal
-        c = st.columns([0.34, 0.12, 0.08, 0.08, 0.08, 0.16, 0.14], vertical_alignment="center")
-        c[0].markdown(f"**{item['name']}**  \n`{sku}`")
-        c[1].markdown(f"${item['price']:,.2f}")
-        if c[2].button("−", key=f"cart_tab_dec_{sku}", use_container_width=True):
+        st.markdown(
+            f"""
+            <div class="cart-item-card">
+                <div>
+                    <p class="cart-item-title">{item['name']}</p>
+                    <p class="cart-item-meta">{sku} · ${item['price']:,.2f} each</p>
+                </div>
+                <div class="cart-item-subtotal">
+                    <span>Subtotal</span>
+                    <strong>${subtotal:,.2f}</strong>
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True,
+        )
+
+        controls = st.columns([0.08, 0.10, 0.08, 0.52, 0.16], vertical_alignment="center")
+        if controls[0].button("−", key=f"cart_tab_dec_{sku}", use_container_width=True):
             _decrement_cart(sku)
             st.rerun()
-        c[3].markdown(f'<div class="qty-pill">{cart[sku]["quantity"]}</div>', unsafe_allow_html=True)
-        if c[4].button(
+        controls[1].markdown(f'<div class="qty-pill cart-qty-pill">{cart[sku]["quantity"]}</div>', unsafe_allow_html=True)
+        if controls[2].button(
             "＋",
             key=f"cart_tab_inc_{sku}",
             disabled=cart[sku]["quantity"] >= cart[sku]["stock"],
@@ -608,8 +851,8 @@ def _render_cart(tools: MeridianTools) -> None:
         ):
             _increment_cart(sku)
             st.rerun()
-        c[5].markdown(f"**${cart[sku]['price'] * cart[sku]['quantity']:,.2f}**")
-        if c[6].button("Remove", key=f"rm_{sku}"):
+        controls[3].markdown('<div class="cart-control-spacer"></div>', unsafe_allow_html=True)
+        if controls[4].button("Remove", key=f"rm_{sku}", use_container_width=True):
             del cart[sku]
             _persist_cart()
             st.rerun()
@@ -885,13 +1128,20 @@ def _notice(text: str, kind: str = "info") -> None:
 
 
 def _extract_customer_id(result: str) -> str:
-    match = re.search(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", result)
-    if match:
-        return match.group(0)
-    for line in result.splitlines():
-        if "customer" in line.lower() and "id" in line.lower():
-            return line.split(":", 1)[-1].strip()
-    return result.splitlines()[0].strip()
+    return extract_customer_id(result)
+
+
+def _looks_like_pin_submission(prompt: str) -> bool:
+    if st.session_state.customer_id:
+        return False
+    lowered = prompt.lower()
+    has_pending_auth = any(
+        bool(msg.get("auth_challenge") or msg.get("auth_email_entry") or msg.get("auth_prompt"))
+        for msg in st.session_state.get("messages", [])
+    )
+    if has_pending_auth and re.fullmatch(r"\D*\d{4}\D*", prompt.strip()):
+        return True
+    return bool(re.search(r"\bpin\b", lowered) and re.search(r"\b\d{4}\b", prompt))
 
 
 def _mask_email(email: str) -> str:
@@ -967,6 +1217,35 @@ def _is_order_history_prompt(prompt: str) -> bool:
     return "order" in lowered and any(
         phrase in lowered
         for phrase in ["recent", "history", "past", "previous", "show", "list", "my"]
+    )
+
+
+def _requires_chat_auth(prompt: str) -> bool:
+    lowered = prompt.lower()
+    sign_in_intent = any(
+        phrase in lowered
+        for phrase in [
+            "sign in",
+            "signin",
+            "log in",
+            "login",
+            "authenticate",
+            "my account",
+            "my profile",
+        ]
+    )
+    protected_request = any(
+        word in lowered
+        for word in ["order", "orders", "history", "purchase", "shipment", "checkout"]
+    )
+    return sign_in_intent or protected_request
+
+
+def _is_auth_only_action_prompt(prompt: str) -> bool:
+    lowered = prompt.lower()
+    return any(
+        word in lowered
+        for word in ["order", "orders", "history", "purchase", "shipment", "checkout", "profile", "account"]
     )
 
 
@@ -1239,6 +1518,20 @@ def _apply_styles() -> None:
             line-height: 1.65;
             padding: 8px 0 14px;
         }}
+        .secure-auth-box {{
+            background: #F8FAFC;
+            border: 1px solid {_BORDER};
+            border-left: 3px solid {_GOLD};
+            border-radius: 8px;
+            margin: 10px 0 8px;
+            padding: 10px 12px;
+        }}
+        .secure-auth-box p {{
+            color: {_DARK} !important;
+            font-size: 0.82rem !important;
+            line-height: 1.45;
+            margin: 0 !important;
+        }}
 
         /* Brand header */
         .brand-wordmark {{
@@ -1335,6 +1628,55 @@ def _apply_styles() -> None:
             line-height: 36px;
             text-align: center;
             width: 100%;
+        }}
+
+        /* Cart items */
+        .cart-item-card {{
+            align-items: center;
+            background: {_CARD_BG};
+            border: 1px solid {_BORDER};
+            border-radius: 12px;
+            display: grid;
+            gap: 16px;
+            grid-template-columns: minmax(0, 1fr) auto;
+            margin: 0 0 10px;
+            padding: 18px 20px;
+        }}
+        .cart-item-title {{
+            color: {_DARK} !important;
+            font-size: 1rem !important;
+            font-weight: 700 !important;
+            line-height: 1.3;
+            margin: 0 0 6px !important;
+        }}
+        .cart-item-meta {{
+            color: {_MUTED} !important;
+            font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+            font-size: 0.78rem !important;
+            margin: 0 !important;
+        }}
+        .cart-item-subtotal {{
+            min-width: 140px;
+            text-align: right;
+        }}
+        .cart-item-subtotal span {{
+            color: {_MUTED} !important;
+            display: block;
+            font-size: 0.72rem;
+            font-weight: 600;
+            margin-bottom: 3px;
+            text-transform: uppercase;
+        }}
+        .cart-item-subtotal strong {{
+            color: {_DARK} !important;
+            display: block;
+            font-size: 1.05rem;
+        }}
+        .cart-qty-pill {{
+            max-width: 72px;
+        }}
+        .cart-control-spacer {{
+            height: 38px;
         }}
 
         /* Cart total */
@@ -1515,6 +1857,13 @@ def _apply_styles() -> None:
             }}
             .product-card {{
                 min-height: auto;
+            }}
+            .cart-item-card {{
+                grid-template-columns: 1fr;
+            }}
+            .cart-item-subtotal {{
+                min-width: 0;
+                text-align: left;
             }}
         }}
         </style>
